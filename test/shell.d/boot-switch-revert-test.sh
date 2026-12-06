@@ -21,6 +21,9 @@ awk '
 
 echo 0123456789abcdef0123456789abcdef >"$test_tmp/machine-id"
 echo 11111111-1111-1111-1111-111111111111 >"$test_tmp/boot-id"
+mkdir -p "$test_tmp/root/etc/mkinitcpio.conf.d"
+printf 'HOOKS=(base udev filesystems)\n' >"$test_tmp/root/etc/mkinitcpio.conf"
+cp "$ROOT/etc/mkinitcpio.conf.d/00-omarchy-hooks.conf" "$test_tmp/root/etc/mkinitcpio.conf.d/"
 machine=01234567
 
 run() {
@@ -29,6 +32,7 @@ run() {
     source "$1/functions"
     STORE=$1/store ESP=$1/esp LOADER_PATH="\\EFI\\systemd\\systemd-bootx64.efi" LOADER_LABEL="Omarchy Boot"
     SNAPSHOTS=$1/snapshots MACHINE_ID_FILE=$1/machine-id BOOT_ID_FILE=${BOOT_ID_FILE:-$1/boot-id} FALLBACK=EFI/BOOT/BOOTX64.EFI LOADER_SOURCE=$1/systemd-bootx64.efi
+    INITCPIO_ROOT=$1/root
     mkdir -p "$STORE"
     eval "$2"
   ' _ "$test_tmp" "$1"
@@ -107,6 +111,51 @@ run 'state_set phase promoted; finalize' 2>/dev/null || status=$?
 [[ -z $(run 'state_get final_step') && $(run 'state_get notice_key') == finishNoPackage ]] ||
   fail "a finish without the package records no step and leaves a notice" "$(cat "$test_tmp/store/state")"
 pass "a finish that can't find its package leaves the switch revertible"
+
+new_esp
+conf_dir=$test_tmp/root/etc/mkinitcpio.conf.d
+printf '%s\n' \
+  'HOOKS=(base udev plymouth keyboard autodetect microcode modconf kms keymap consolefont block encrypt filesystems fsck btrfs-overlayfs)' \
+  'FILES+=(/etc/vconsole.conf)' >"$conf_dir/omarchy_hooks.conf"
+cp "$ROOT/etc/mkinitcpio.conf.d/omarchy_hooks.conf" "$conf_dir/omarchy_hooks.conf.pacnew"
+
+switch_findings() {
+  run 'BOOT=$ESP PARTITIONS_ERROR=
+    problems=() notes=()
+    machine_fits() { :; }
+    findmnt() { echo "btrfs /@"; }
+    snapshot_boot() { return 1; }
+    check_cmdline() { :; }
+    df() { echo 99999999999; }
+    preflight
+    printf "%s\n" "${problems[@]}"'
+}
+
+finish_with_hooks() {
+  run 'cached_package() { echo "$STORE/omarchy-boot-systemd.pkg.tar.zst"; }
+    pacman() { touch "$STORE/pacman-called"; return 1; }
+    state_set phase promoted
+    finalize'
+}
+
+findings=$(switch_findings)
+status=0
+output=$(finish_with_hooks 2>&1) || status=$?
+if [[ $findings != *"btrfs-overlayfs"* || $output != *"btrfs-overlayfs"* || -e $test_tmp/store/pacman-called ]]; then
+  fail "effective btrfs-overlayfs blocks preflight and finalize before pacman" "$findings"$'\n'"$output (finalize exit $status, final_step=$(run 'state_get final_step'))"
+fi
+((status == 1)) && [[ -z $(run 'state_get final_step') ]] ||
+  fail "a finish blocked by btrfs-overlayfs leaves the switch revertible"
+pass "effective btrfs-overlayfs blocks preflight and finalize before pacman"
+
+printf 'HOOKS+=(btrfs-overlayfs)\n' >"$conf_dir/zz-2.conf"
+printf 'HOOKS=(base udev filesystems omarchy-snapshot-overlay omarchy-restore)\n' >"$conf_dir/zz-10.conf"
+findings=$(switch_findings)
+[[ $findings != *"btrfs-overlayfs"* ]] || fail "a later HOOKS override clears the preflight block" "$findings"
+finish_with_hooks >/dev/null 2>&1 || true
+[[ -e $test_tmp/store/pacman-called ]] || fail "a later HOOKS override lets finalize reach pacman"
+pass "an override later in version order clears the stale-hook block"
+rm -f "$conf_dir"/{omarchy_hooks.conf,omarchy_hooks.conf.pacnew,zz-2.conf,zz-10.conf}
 
 # The finish's last step takes over the fallback loader when it is Limine's,
 # whatever version that is now, and leaves another system's.

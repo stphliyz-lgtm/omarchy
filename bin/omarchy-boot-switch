@@ -34,6 +34,8 @@
 set -euo pipefail
 
 STORE=${OMARCHY_BOOT_STORE:-/var/lib/omarchy/boot}
+INITCPIO_ROOT=${OMARCHY_INITCPIO_ROOT:-/}
+INITCPIO_ROOT=${INITCPIO_ROOT%/}
 # The ESP systemd-boot starts from, with loader.conf, and $BOOT, where the
 # boot images go: an XBOOTLDR partition beside Windows' ESP, or the same ESP.
 # Where omarchy-boot-partitions can't tell, nothing that writes runs.
@@ -262,6 +264,41 @@ snapshot_boot() {
   grep -qE '(^| )rootflags=([^ ]*,)?subvol=/?@/[.]snapshots/[0-9]+/snapshot( |,|$)' /proc/cmdline
 }
 
+check_initcpio_hooks() {
+  local conf_dir=$INITCPIO_ROOT/etc/mkinitcpio.conf.d file obsolete_hook
+  local -a configs=("$INITCPIO_ROOT/etc/mkinitcpio.conf")
+  if [[ -d $conf_dir ]]; then
+    while IFS= read -r -d '' file; do
+      [[ -r $conf_dir/$file ]] && configs+=("$conf_dir/$file")
+    done < <(LC_ALL=C.UTF-8 find "$conf_dir" -maxdepth 1 -xtype f -name '*.conf' -printf '%f\0' | LC_ALL=C.UTF-8 sort -zVu)
+  fi
+
+  if ! obsolete_hook=$(cat -- "${configs[@]}" | bash -c '
+    source /dev/stdin >/dev/null || exit 1
+    if [[ ${HOOKS@a} != *a* ]]; then
+      read -ra HOOKS <<<"${HOOKS:-}"
+    fi
+    for hook in "${HOOKS[@]}"; do
+      if [[ $hook == "btrfs-overlayfs" ]]; then
+        printf "%s\n" "$hook"
+        break
+      fi
+    done
+  '); then
+    echo "Could not read the effective mkinitcpio HOOKS. Check /etc/mkinitcpio.conf and its drop-ins before retrying." >&2
+    return 1
+  fi
+
+  if [[ -n $obsolete_hook ]]; then
+    echo "The effective mkinitcpio HOOKS still include btrfs-overlayfs, provided by limine-mkinitcpio-hook, which the switch removes." >&2
+    echo "Update the active HOOKS in /etc/mkinitcpio.conf or /etc/mkinitcpio.conf.d/ before retrying." >&2
+    if [[ -f $conf_dir/omarchy_hooks.conf.pacnew ]]; then
+      echo "Review and merge /etc/mkinitcpio.conf.d/omarchy_hooks.conf.pacnew, keeping any local changes." >&2
+    fi
+    return 1
+  fi
+}
+
 preflight() {
   machine_fits
   if [[ -n $PARTITIONS_ERROR ]]; then
@@ -283,8 +320,12 @@ preflight() {
   [[ ! -e ${OMARCHY_PROVISIONING_KEY:-/etc/omarchy/provisioning.key} ]] || problem "Finish setting up the machine's owner first."
   [[ ! -e /var/lib/pacman/db.lck ]] || problem "A package transaction is running."
 
-  if ! grep -q 'omarchy-restore' /etc/mkinitcpio.conf.d/00-omarchy-hooks.conf 2>/dev/null; then
+  if ! grep -q 'omarchy-restore' "$INITCPIO_ROOT/etc/mkinitcpio.conf.d/00-omarchy-hooks.conf" 2>/dev/null; then
     problem "This Omarchy version's initramfs hooks aren't installed yet. Run omarchy update first."
+  fi
+  local initcpio_problem
+  if ! initcpio_problem=$(check_initcpio_hooks 2>&1); then
+    problem "$initcpio_problem"
   fi
 
   # Room for a boot image per kernel plus staging copies on the ESP, and the
@@ -685,6 +726,7 @@ finalize() {
     local package
     package=$(cached_package)
     [[ -n $package ]] || { notice finishNoPackage; return 1; }
+    check_initcpio_hooks || return 1
     # Recorded before the transaction: once it has started, Limine may be
     # gone, and revert must not run.
     state_set final_step packages-started
