@@ -265,6 +265,7 @@ mkdir -p "$hint_bin"
 printf '#!/bin/bash\nexit "${HYBRID_GPU:-0}"\n' >"$hint_bin/omarchy-hw-hybrid-gpu"
 printf '#!/bin/bash\nprintf "%%s\\n" "$@" >"%s"\n' "$tmp/notify" >"$hint_bin/omarchy-notification-send"
 printf '#!/bin/bash\nprintf "%%s\\n" "$*" >>"%s"\n' "$tmp/umu" >"$hint_bin/umu-run"
+printf 'printf "%%s\\n" "$PROTONPATH" >"%s"\n' "$tmp/launch-protonpath" >>"$hint_bin/umu-run"
 printf '#!/bin/bash\nexit 1\n' >"$hint_bin/pgrep"
 printf '#!/bin/bash\necho "[]"\n' >"$hint_bin/hyprctl"
 chmod +x "$hint_bin"/*
@@ -294,3 +295,47 @@ HOME="$bnet_home" OMARCHY_PATH="$ROOT" OMARCHY_LANGUAGE_FILE="$tmp/no-lang" \
 [[ ! -e $tmp/notify ]] || fail "Battle.net sends no Integrated-mode hint in Hybrid mode" "$(cat "$tmp/notify")"
 [[ -s $tmp/umu ]] || fail "Battle.net launches in Hybrid mode"
 pass "Battle.net launch sends a transient Switch to dGPU hint only in Integrated mode"
+
+[[ $(cat "$tmp/launch-protonpath") == "GE-Latest" ]] ||
+  fail "Battle.net launcher selects GE-Latest" "$(cat "$tmp/launch-protonpath")"
+
+for command in curl update-desktop-database sleep; do
+  printf '#!/bin/bash\nexit 0\n' >"$hint_bin/$command"
+done
+printf '#!/bin/bash\nprintf "%%s\\n" "$PROTONPATH" >"%s"\n' "$tmp/install-protonpath" >"$hint_bin/setsid"
+printf '#!/bin/bash\nexit 1\n' >"$hint_bin/omarchy-pkg-present"
+printf '#!/bin/bash\ntouch "%s"\nexit "$CONFIRM_STATUS"\n' "$tmp/proton-prompt" >"$hint_bin/gum"
+chmod +x "$hint_bin"/*
+
+HOME="$tmp/bnet-install-home" OMARCHY_PATH="$ROOT" PATH="$hint_bin:$stub_bin:$ROOT/bin:$PATH" \
+  bash "$ROOT/bin/omarchy-install-gaming-battlenet" >"$tmp/bnet-install.out" 2>&1 ||
+  fail "Battle.net starts its installer" "$(cat "$tmp/bnet-install.out")"
+[[ $(cat "$tmp/install-protonpath") == "GE-Latest" ]] ||
+  fail "Battle.net installer selects GE-Latest" "$(cat "$tmp/install-protonpath")"
+pass "Battle.net installer and launcher select GE-Latest"
+
+bnet_data=$tmp/bnet-data
+bnet_proton="$bnet_data/umu/compatibilitytools/GE-Latest"
+other_proton="$bnet_data/umu/compatibilitytools/UMU-Latest"
+steam_proton="$bnet_home/.local/share/Steam/compatibilitytools.d/GE-Proton11-19"
+mkdir -p "$bnet_proton" "$other_proton" "$steam_proton"
+
+remove_battlenet() {
+  HOME="$bnet_home" XDG_DATA_HOME="$bnet_data" CONFIRM_STATUS="$1" OMARCHY_PATH="$ROOT" \
+    OMARCHY_LANGUAGE_FILE="$tmp/no-lang" PATH="$hint_bin:$stub_bin:$ROOT/bin:$PATH" \
+    bash "$ROOT/bin/omarchy-remove-gaming-battlenet" >"$tmp/bnet-remove.out" 2>&1 ||
+    fail "Battle.net removal succeeds" "$(cat "$tmp/bnet-remove.out")"
+}
+
+remove_battlenet 1
+[[ -e $tmp/proton-prompt && -d $bnet_proton ]] || fail "declining removal preserves GE-Latest"
+
+rm -f "$tmp/proton-prompt"
+remove_battlenet 0
+[[ -e $tmp/proton-prompt && ! -e $bnet_proton ]] || fail "confirming removal deletes GE-Latest"
+[[ -d $steam_proton && -d $other_proton ]] || fail "removing GE-Latest preserves Steam Proton and other umu data"
+
+rm -f "$tmp/proton-prompt"
+remove_battlenet 0
+[[ ! -e $tmp/proton-prompt ]] || fail "no Proton prompt when GE-Latest is absent"
+pass "Battle.net prompts only for GE-Latest and removes it only on confirmation"
